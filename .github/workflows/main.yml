@@ -1,0 +1,149 @@
+
+name: JOELANG Linux Exporter
+
+on:
+  workflow_dispatch:
+    inputs:
+      archive_path:
+        description: "Path to JOELANG ZIP file"
+        required: true
+        default: "JOELANG.zip"
+  push:
+    paths:
+      - "JOELANG.zip"
+      - ".github/workflows/joelang-linux.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Linux ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            unzip zip build-essential \
+            cmake make pkg-config \
+            golang-go
+
+      - name: Validate ZIP archive
+        env:
+          ARCHIVE: ${{ github.event.inputs.archive_path || 'JOELANG.zip' }}
+        run: |
+          test -f "$ARCHIVE" || {
+            echo "::error::JOELANG ZIP archive not found: $ARCHIVE"
+            exit 1
+          }
+
+          python3 - "$ARCHIVE" <<'PY'
+          import sys, zipfile
+          from pathlib import PurePosixPath
+
+          archive = sys.argv[1]
+          with zipfile.ZipFile(archive) as z:
+              for item in z.infolist():
+                  p = PurePosixPath(item.filename)
+                  if p.is_absolute() or ".." in p.parts:
+                      raise SystemExit("Unsafe ZIP path: " + item.filename)
+              if z.testzip():
+                  raise SystemExit("Corrupted ZIP archive")
+          print("Archive validated successfully")
+          PY
+
+      - name: Extract JOELANG
+        env:
+          ARCHIVE: ${{ github.event.inputs.archive_path || 'JOELANG.zip' }}
+        run: |
+          mkdir -p source dist
+          python3 - "$ARCHIVE" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              z.extractall("source")
+          PY
+
+      - name: Detect project type
+        id: detect
+        run: |
+          if find source -name CMakeLists.txt | grep -q .; then
+            echo "type=cmake" >> "$GITHUB_OUTPUT"
+          elif find source -name go.mod | grep -q .; then
+            echo "type=go" >> "$GITHUB_OUTPUT"
+          elif find source -name Makefile | grep -q .; then
+            echo "type=make" >> "$GITHUB_OUTPUT"
+          elif find source -name '*.cpp' | grep -q .; then
+            echo "type=cpp" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Unsupported or unrecognized project structure"
+            exit 1
+          fi
+
+      - name: Build CMake project
+        if: steps.detect.outputs.type == 'cmake'
+        run: |
+          CMAKE_FILE=$(find "$GITHUB_WORKSPACE/source" -name CMakeLists.txt -print -quit)
+          PROJECT_DIR=$(dirname "$CMAKE_FILE")
+          cmake -S "$PROJECT_DIR" -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/dist"
+          cmake --build build --parallel 2
+          cmake --install build
+
+      - name: Build Go project
+        if: steps.detect.outputs.type == 'go'
+        run: |
+          GO_MOD=$(find source -name go.mod -print -quit)
+          PROJECT_DIR=$(dirname "$GO_MOD")
+          cd "$PROJECT_DIR"
+          go test ./...
+          go build -trimpath -ldflags="-s -w" -o "$GITHUB_WORKSPACE/dist/joelang" .
+
+      - name: Build Make project
+        if: steps.detect.outputs.type == 'make'
+        run: |
+          MAKEFILE=$(find source -name Makefile -print -quit)
+          cd "$(dirname "$MAKEFILE")"
+          make -j2
+          mkdir -p "$GITHUB_WORKSPACE/dist/build-output"
+          find . -maxdepth 3 -type f -executable \
+            ! -path './.git/*' \
+            -exec cp --parents {} "$GITHUB_WORKSPACE/dist/build-output/" \;
+
+      - name: Build C++ project
+        if: steps.detect.outputs.type == 'cpp'
+        run: |
+          cd source
+          g++ -std=c++20 -O2 -pthread \
+            $(find . -name '*.cpp' -print) \
+            -o "$GITHUB_WORKSPACE/dist/joelang"
+
+      - name: Package Linux build
+        run: |
+          printf 'JOELANG Linux build\nArchitecture: %s\n' \
+            "${{ matrix.arch }}" > dist/BUILD_INFO.txt
+
+          cd dist
+          zip -r "../JOELANG-Linux-${{ matrix.arch }}.zip" .
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: JOELANG-Linux-${{ matrix.arch }}
+          path: JOELANG-Linux-${{ matrix.arch }}.zip
+          if-no-files-found: error
+          retention-days: 30
