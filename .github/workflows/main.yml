@@ -7,10 +7,10 @@ on:
       archive_path:
         description: "Path to JOELANG ZIP file"
         required: true
-        default: "JOELANG.zip"
+        default: "joelang.zip"
   push:
     paths:
-      - "JOELANG.zip"
+      - "joelang.zip"
       - ".github/workflows/joelang-linux.yml"
 
 permissions:
